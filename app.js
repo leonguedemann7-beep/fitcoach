@@ -6,6 +6,7 @@ const iso = d => { const x = new Date(d); x.setMinutes(x.getMinutes() - x.getTim
 const todayIso = () => iso(new Date());
 const fmtDate = s => new Date(s + 'T12:00').toLocaleDateString('de-DE', { weekday: 'short', day: '2-digit', month: '2-digit' });
 
+const mealByTime = () => { const h = new Date().getHours(); return h < 11 ? 'breakfast' : h < 15 ? 'lunch' : h < 18 ? 'snack' : 'dinner'; };
 const MEALS = { breakfast: 'Frühstück', lunch: 'Mittagessen', dinner: 'Abendessen', snack: 'Snacks' };
 const OFF = 'https://world.openfoodfacts.org';
 const OFF_FIELDS = 'code,product_name,product_name_de,brands,nutriments,serving_quantity';
@@ -65,6 +66,9 @@ async function renderToday(v) {
   const left = goal - sum.kcal;
   const pct = Math.min(100, (sum.kcal / goal) * 100);
   const adjLog = (await DB.get('kv', 'adjustLog')) || [];
+  const yd = new Date(state.date + 'T12:00'); yd.setDate(yd.getDate() - 1);
+  const yEntries = await DB.byDate('food', iso(yd));
+  const yMeals = {}; yEntries.forEach(e => { yMeals[e.meal] = Math.round((yMeals[e.meal] || 0) + e.kcal); });
   const lastAdj = adjLog[adjLog.length - 1];
   const showAdj = lastAdj && !lastAdj.seen;
   const bar = (label, val, goal, cls) => `
@@ -91,7 +95,7 @@ async function renderToday(v) {
         ${list.map(e => `<div class="entry" data-id="${e.id}">
           <div><div class="name">${esc(e.name)}</div><small>${e.grams ? e.grams + ' g · ' : ''}E ${r1(e.protein)} · K ${r1(e.carbs)} · F ${r1(e.fat)}</small></div>
           <span>${Math.round(e.kcal)}</span></div>`).join('')}
-        <button class="add" data-meal="${k}">+ Hinzufügen</button>
+        <div class="row2"><button class="add" data-meal="${k}">+ Hinzufügen</button>${!list.length && yMeals[k] ? `<button class="add copy" data-copy="${k}">Wie gestern (${yMeals[k]} kcal)</button>` : ''}</div>
       </section>`;
     }).join('')}
     <section class="card meal">
@@ -102,6 +106,10 @@ async function renderToday(v) {
 
   if ($('#adjOk')) $('#adjOk').onclick = async () => { lastAdj.seen = true; await DB.put('kv', adjLog, 'adjustLog'); render(); };
   $('#addAct').onclick = () => openActivity();
+  v.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => {
+    for (const e of yEntries.filter(x => x.meal === b.dataset.copy)) { const { id, ...rest } = e; await DB.put('food', { ...rest, date: state.date, createdAt: Date.now() }); }
+    toast('Von gestern übernommen'); render();
+  });
   v.querySelectorAll('.entry.act').forEach(el => el.onclick = () => openEditActivity(Number(el.dataset.id)));
   v.querySelectorAll('.add[data-meal]').forEach(b => b.onclick = () => openAddFood(b.dataset.meal));
   v.querySelectorAll('.entry:not(.act)').forEach(el => el.onclick = () => openEditEntry(Number(el.dataset.id)));
@@ -112,6 +120,8 @@ function openAddFood(meal) {
     <div class="search-row">
       <input id="q" type="search" placeholder="Lebensmittel suchen, z. B. Skyr" autocomplete="off">
       <button id="scanBtn" class="icon-btn big" aria-label="Barcode scannen">▥</button>
+      <label class="icon-btn big photo-btn" aria-label="Essen fotografieren"><svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
+        <input id="foodPhoto" type="file" accept="image/*" capture="environment" hidden></label>
     </div>
     <div id="scanArea"></div>
     <div id="results"><p class="muted">Zuletzt gegessen wird geladen …</p></div>
@@ -122,6 +132,7 @@ function openAddFood(meal) {
   q.onkeydown = e => { if (e.key === 'Enter') { clearTimeout(timer); searchFood(q.value.trim(), meal); } };
   $('#scanBtn').onclick = () => startScanner(meal);
   $('#manualBtn').onclick = () => openManual(meal);
+  $('#foodPhoto').onchange = e => { const f = e.target.files[0]; if (f) analyzePhoto(f, meal); };
   showRecent(meal);
 }
 
@@ -261,6 +272,56 @@ function openPortion(f, meal) {
   };
 }
 
+// Essen per Foto: Bild geht einmalig an Gemini, wird nicht gespeichert.
+async function analyzePhoto(file, meal) {
+  if (!(await Coach.settings()).key) { openModal('Coach nicht verbunden', '<p>Für die Foto-Erkennung braucht es den kostenlosen KI-Schlüssel. Richte ihn im Coach-Tab ein.</p>'); return; }
+  const blob = await compress(file, 1024);
+  const url = URL.createObjectURL(blob);
+  openModal('Foto wird analysiert', `<img class="food-img" src="${url}" alt=""><p class="muted">Der Coach schaut sich dein Essen an …</p>`);
+  const data = (await b64(blob)).split(',')[1];
+  const prompt = `Analysiere das Essen auf dem Foto. Erkenne jede Komponente, schätze die Menge in Gramm realistisch (Tellergröße, Besteck als Maßstab) und die Nährwerte.
+Antworte nur mit JSON: {"items": [{"name": "deutscher Name", "grams": 0, "kcal": 0, "protein": 0, "carbs": 0, "fat": 0}], "comment": "1 kurzer Satz, z. B. Unsicherheit oder Tipp"}
+Wenn kein Essen zu sehen ist: {"items": [], "comment": "Kein Essen erkannt."}`;
+  try {
+    const raw = await Coach.generate({ contents: [{ role: 'user', parts: [{ inline_data: { mime_type: 'image/jpeg', data } }, { text: prompt }] }],
+      generationConfig: { responseMimeType: 'application/json', temperature: 0.3 } });
+    const j = Coach.parseJson(raw) || {};
+    const items = (j.items || []).filter(i => i && i.name).map(i => ({ ...i, g0: Number(i.grams) || 100 }));
+    if (!items.length) { $('#modalBody').innerHTML = `<img class="food-img" src="${url}"><p>${esc(j.comment || 'Kein Essen erkannt.')}</p>`; return; }
+    $('#modalTitle').textContent = 'Erkannt';
+    $('#modalBody').innerHTML = `<img class="food-img" src="${url}" alt="">
+      ${j.comment ? `<p class="muted small">${esc(j.comment)}</p>` : ''}
+      ${items.map((it, i) => `<div class="pitem"><label class="pchk"><input type="checkbox" data-i="${i}" checked><span>${esc(it.name)}</span></label>
+        <div class="pg"><input type="number" inputmode="numeric" data-g="${i}" value="${Math.round(it.g0)}"><small>g</small><b data-k="${i}">${Math.round(it.kcal)} kcal</b></div></div>`).join('')}
+      <label>Mahlzeit<select id="pMeal">${Object.entries(MEALS).map(([k, l]) => `<option value="${k}" ${k === meal ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+      <div id="pSum" class="calc"></div>
+      <p class="muted small">Schätzung der KI, prüf die Mengen kurz. Das Foto wird nicht gespeichert.</p>
+      <button id="pSave" class="primary full">Eintragen</button>`;
+    const factor = i => (Number($(`[data-g="${i}"]`).value) || 0) / items[i].g0;
+    const upd = () => {
+      let k = 0;
+      items.forEach((it, i) => { const kc = it.kcal * factor(i); $(`[data-k="${i}"]`).textContent = `${Math.round(kc)} kcal`; if ($(`[data-i="${i}"]`).checked) k += kc; });
+      $('#pSum').innerHTML = `<b>Gesamt ${Math.round(k)} kcal</b>`;
+    };
+    document.querySelectorAll('.pitem input').forEach(x => x.oninput = upd); upd();
+    $('#pSave').onclick = async () => {
+      const m = $('#pMeal').value; let n = 0;
+      for (let i = 0; i < items.length; i++) {
+        if (!$(`[data-i="${i}"]`).checked) continue;
+        const it = items[i], f = factor(i), g = Math.round(it.g0 * f);
+        const per100 = it.g0 ? { kcal: it.kcal / it.g0 * 100, protein: (+it.protein || 0) / it.g0 * 100, carbs: (+it.carbs || 0) / it.g0 * 100, fat: (+it.fat || 0) / it.g0 * 100 } : null;
+        await DB.put('food', { date: state.date, meal: m, name: it.name, grams: g, kcal: it.kcal * f, protein: (+it.protein || 0) * f, carbs: (+it.carbs || 0) * f, fat: (+it.fat || 0) * f,
+          per100, source: 'photo', createdAt: Date.now() });
+        if (per100) await DB.put('recent', { key: 'photo:' + it.name.toLowerCase(), name: it.name, brand: 'Foto', per100, lastGrams: g, used: Date.now() });
+        n++;
+      }
+      URL.revokeObjectURL(url); closeModal(); toast(`${n} ${n === 1 ? 'Eintrag' : 'Einträge'} gespeichert`); render();
+    };
+  } catch (e) {
+    $('#modalBody').innerHTML = `<img class="food-img" src="${url}"><p>${esc(e.message)}</p><p class="muted small">Du kannst das Essen auch suchen oder dem Coach schreiben.</p>`;
+  }
+}
+
 function openManual(meal) {
   openModal('Selbst eingeben', `
     <p class="muted">Werte von der Verpackung oder geschätzt. Wird für später gespeichert.</p>
@@ -367,7 +428,7 @@ async function renderCoach(v) {
   v.innerHTML = `<div id="chat">${msgs.length ? '' : `<div class="msg bot">Hi ${esc(state.profile.name || '')}! Ich bin dein Coach. Sag mir einfach, was du gegessen oder trainiert hast, z. B. „2 Brötchen mit Käse zum Frühstück“ oder „2 Stunden Hockey gespielt“. Oder frag mich, was du heute noch essen kannst.</div>`}
     ${msgs.map(msgHtml).join('')}</div>
     <div id="chips">${['Was kann ich heute noch essen?', 'Wie läuft meine Woche?', 'Eiweißreicher Snack?'].map(c => `<button class="chip">${c}</button>`).join('')}</div>
-    <form id="chatForm"><textarea id="chatIn" rows="1" placeholder="Schreib deinem Coach …"></textarea><button class="primary send" aria-label="Senden">↑</button></form>`;
+    <form id="chatForm"><label class="icon-btn photo-btn chatcam" aria-label="Essen fotografieren"><svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg><input id="chatPhoto" type="file" accept="image/*" capture="environment" hidden></label><textarea id="chatIn" rows="1" placeholder="Schreib deinem Coach …"></textarea><button class="primary send" aria-label="Senden">↑</button></form>`;
   const box = $('#chat'); box.scrollTop = box.scrollHeight; window.scrollTo(0, document.body.scrollHeight);
   const inp = $('#chatIn');
   inp.oninput = () => { inp.style.height = 'auto'; inp.style.height = Math.min(120, inp.scrollHeight) + 'px'; };
@@ -375,6 +436,7 @@ async function renderCoach(v) {
   inp.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !('ontouchstart' in window)) { e.preventDefault(); send(inp.value.trim()); } };
   v.querySelectorAll('#chips .chip').forEach(c => c.onclick = () => send(c.textContent));
   v.querySelectorAll('.diag').forEach(c => c.onclick = runDiagnose);
+  $('#chatPhoto').onchange = e => { const f = e.target.files[0]; if (f) { state.date = todayIso(); analyzePhoto(f, mealByTime()); } };
 }
 function msgHtml(m) {
   const logs = (m.logged || []).map(l => `<div class="logged">✓ ${esc(l)}</div>`).join('');
@@ -565,9 +627,9 @@ function weekKey(dateStr) {
   return `KW ${wk} / ${d.getFullYear()}`;
 }
 
-async function compress(file) {
+async function compress(file, max = 1200) {
   const img = await createImageBitmap(file);
-  const max = 1200, s = Math.min(1, max / Math.max(img.width, img.height));
+  const s = Math.min(1, max / Math.max(img.width, img.height));
   const c = document.createElement('canvas');
   c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
   c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
@@ -587,7 +649,7 @@ async function renderPhotos(v) {
 
   v.innerHTML = `
     <section class="card">
-      <p>${hasThisWeek ? '✅ Foto für diese Woche ist drin.' : '📅 Für diese Woche fehlt noch dein Fortschrittsfoto.'}</p>
+      <p>${hasThisWeek ? '✓ Foto für diese Woche ist drin.' : 'Für diese Woche fehlt noch dein Fortschrittsfoto.'}</p>
       <div class="grid2">
         ${['front', 'side', 'back'].map(pose => `<label class="upload">${{ front: 'Vorne', side: 'Seite', back: 'Hinten' }[pose]}
           <input type="file" accept="image/*" capture="environment" data-pose="${pose}" hidden><span>+ Foto</span></label>`).join('')}

@@ -202,3 +202,17 @@ details summary { cursor: pointer; margin-top: 8px; }
 .kb small { position: absolute; bottom: -18px; font-size: 10px; color: var(--muted); }
 .kline { position: absolute; left: 0; right: 0; border-top: 1px dashed var(--accent2); }
 .set.head span:first-child { text-align: center; }
+
+/* ---- Foto-Erkennung ---- */
+.photo-btn { display: grid; place-items: center; margin: 0; cursor: pointer; }
+.photo-btn svg { width: 22px; height: 22px; stroke: var(--text); fill: none; stroke-width: 1.5; }
+.food-img { width: 100%; max-height: 240px; object-fit: cover; border-radius: 12px; margin-top: 6px; }
+.pitem { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid var(--line); }
+.pchk { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--text); font-size: 15px; text-transform: none; letter-spacing: 0; flex: 1; }
+.pchk input { width: 20px; height: 20px; margin: 0; accent-color: var(--accent); flex: 0 0 auto; }
+.pg { display: flex; align-items: center; gap: 4px; }
+.pg input { width: 70px; margin: 0; padding: 8px; text-align: center; }
+.pg b { min-width: 72px; text-align: right; font-weight: 500; font-size: 14px; }
+.chatcam { width: 44px; height: 44px; flex: 0 0 44px; align-self: flex-end; background: var(--card2); border-radius: 50%; }
+.add.copy { color: var(--muted); }
+.meal .row2 { margin-top: 0; }
