@@ -1,57 +1,123 @@
 // KI-Coach über Google Gemini (Gratis-Stufe). Schlüssel liegt nur auf diesem Gerät.
 const Coach = (() => {
   const API = 'https://generativelanguage.googleapis.com/v1beta';
-  const DEFAULT_MODEL = 'gemini-flash-latest';
+  // Reihenfolge: beste Gratis-Modelle zuerst. Fällt eins aus (nicht vorhanden, Kontingent leer),
+  // wird automatisch das nächste probiert.
+  const CANDIDATES = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-flash-latest',
+    'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite', 'gemini-flash-lite-latest'];
+  const SKIP = /(image|tts|audio|live|transcribe|embedding|robotics|omni|veo|lyria|imagen|aqa|banana)/;
 
   async function settings() { return (await DB.get('kv', 'coach')) || {}; }
   async function saveSettings(s) { await DB.put('kv', s, 'coach'); }
+  const cleanKey = k => String(k || '').trim().replace(/^["'“”„]+|["'“”„]+$/g, '').replace(/\s+/g, '');
 
-  // Falls das Modell nicht (mehr) existiert, automatisch ein Flash-Modell suchen.
-  async function pickModel(key, failed) {
-    const res = await fetch(`${API}/models?pageSize=200`, { headers: { 'x-goog-api-key': key } });
-    if (!res.ok) throw await apiError(res);
-    const data = await res.json();
-    const ok = (data.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
-      .map(m => m.name.replace('models/', '')).filter(n => n !== failed);
-    const pref = ok.filter(n => /flash/.test(n) && !/(image|tts|audio|live|thinking|exp)/.test(n));
-    return pref.find(n => /latest/.test(n)) || pref.sort().reverse()[0] || ok[0];
+  function friendly(status, raw) {
+    const m = raw || '';
+    if (/API key not valid|API_KEY_INVALID|invalid api key/i.test(m)) return 'Der KI-Schlüssel ist ungültig. Kopier ihn nochmal komplett aus Google AI Studio und speichere ihn im Profil.';
+    if (/location is not supported|User location/i.test(m)) return 'Google bietet die Gratis-KI an deinem Standort gerade nicht an.';
+    if (/SERVICE_DISABLED|has not been used in project|is disabled/i.test(m)) return 'Die Gemini-API ist in deinem Google-Projekt nicht aktiviert. Erstelle den Schlüssel am besten direkt auf aistudio.google.com/apikey.';
+    if (status === 429) return 'Das Gratis-Kontingent aller Modelle ist für den Moment aufgebraucht. In ein paar Minuten geht es wieder, spätestens morgen.';
+    if (status === 0) return 'Keine Verbindung zu Google. Bist du online?';
+    if (status >= 500) return 'Google ist gerade überlastet. Versuch es gleich nochmal.';
+    return 'Der Coach ist gerade nicht erreichbar.';
+  }
+  function mkErr(status, raw) { const e = new Error(friendly(status, raw)); e.status = status; e.raw = raw; return e; }
+
+  async function call(url, opts, timeout = 45000) {
+    const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), timeout);
+    try {
+      const res = await fetch(url, { ...opts, signal: ctl.signal });
+      let body = null; try { body = await res.json(); } catch (e) {}
+      return { status: res.status, ok: res.ok, body };
+    } catch (e) {
+      return { status: 0, ok: false, body: { error: { message: e.name === 'AbortError' ? 'Zeitüberschreitung' : e.message } } };
+    } finally { clearTimeout(t); }
   }
 
-  async function apiError(res) {
-    let msg = `Fehler ${res.status}`;
-    try { const j = await res.json(); msg = j.error?.message || msg; } catch (e) {}
-    if (res.status === 429) msg = 'Das Gratis-Kontingent ist für den Moment aufgebraucht. Versuch es in ein paar Minuten nochmal.';
-    if (res.status === 400 && /API key/i.test(msg)) msg = 'Der KI-Schlüssel ist ungültig. Prüf ihn im Profil.';
-    const e = new Error(msg); e.status = res.status; return e;
+  async function listModels(key) {
+    const r = await call(`${API}/models?pageSize=1000`, { headers: { 'x-goog-api-key': key } }, 20000);
+    if (!r.ok) throw mkErr(r.status, r.body?.error?.message);
+    return (r.body.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+      .map(m => m.name.replace('models/', ''));
   }
 
-  async function generate(body) {
+  function orderModels(available) {
+    const set = new Set(available);
+    const known = CANDIDATES.filter(m => set.has(m));
+    const extra = available.filter(n => /flash/.test(n) && !SKIP.test(n) && !known.includes(n)).sort().reverse();
+    return [...known, ...extra];
+  }
+
+  // Schlüssel prüfen + verfügbare Modelle merken
+  async function connect(rawKey) {
+    const key = cleanKey(rawKey);
+    if (!/^[A-Za-z0-9_\-]{20,}$/.test(key)) throw new Error('Das sieht nicht wie ein Google-KI-Schlüssel aus (beginnt meist mit „AIza“).');
+    const models = orderModels(await listModels(key));
+    if (!models.length) throw new Error('Für diesen Schlüssel ist kein passendes Gemini-Modell freigeschaltet.');
     const s = await settings();
-    if (!s.key) throw new Error('Kein KI-Schlüssel hinterlegt.');
-    let model = s.model || DEFAULT_MODEL;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const res = await fetch(`${API}/models/${model}:generateContent`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': s.key }, body: JSON.stringify(body),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const text = (data.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');
-        if (!text) throw new Error('Der Coach hat keine Antwort geliefert. Formulier es bitte nochmal anders.');
-        return text;
-      }
-      if (res.status === 404 && attempt === 0) {
-        model = await pickModel(s.key, model);
-        await saveSettings({ ...s, model });
-        continue;
-      }
-      throw await apiError(res);
-    }
+    await saveSettings({ ...s, key, models, model: null, modelsAt: Date.now() });
+    return models;
   }
 
-  async function test(key) {
-    const res = await fetch(`${API}/models?pageSize=1`, { headers: { 'x-goog-api-key': key } });
-    if (!res.ok) throw await apiError(res);
-    return true;
+  // Kern: Anfrage mit automatischem Modellwechsel
+  async function generate(body, log) {
+    const s = await settings();
+    if (!s.key) throw new Error('Kein KI-Schlüssel hinterlegt. Trag ihn im Coach-Tab oder im Profil ein.');
+    let models = s.models && s.models.length ? s.models : CANDIDATES;
+    if (!s.modelsAt || Date.now() - s.modelsAt > 7 * 864e5) {
+      try { models = orderModels(await listModels(s.key)); await saveSettings({ ...s, models, modelsAt: Date.now() }); } catch (e) {}
+    }
+    const order = s.model && models.includes(s.model) ? [s.model, ...models.filter(m => m !== s.model)] : models;
+    let last = null;
+    for (const model of order.slice(0, 8)) {
+      let b = body;
+      for (let variant = 0; variant < 2; variant++) {
+        const r = await call(`${API}/models/${model}:generateContent`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': s.key }, body: JSON.stringify(b),
+        });
+        const msg = r.body?.error?.message || '';
+        log && log.push(`${model}: ${r.ok ? 'OK' : r.status + ' ' + msg.slice(0, 140)}`);
+        if (r.ok) {
+          const cand = r.body.candidates?.[0];
+          const text = (cand?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+          if (!text) { last = mkErr(200, 'leer: ' + (cand?.finishReason || r.body.promptFeedback?.blockReason || '?')); break; }
+          if (s.model !== model) await saveSettings({ ...(await settings()), model });
+          return text;
+        }
+        last = mkErr(r.status, msg);
+        if (r.status === 400 && /API key/i.test(msg)) throw last;
+        // Schema nicht unterstützt → ohne Schema nochmal
+        if (r.status === 400 && variant === 0 && b.generationConfig?.responseSchema) {
+          b = { ...b, generationConfig: { ...b.generationConfig, responseSchema: undefined } };
+          continue;
+        }
+        break; // nächstes Modell
+      }
+      if (last && last.status === 0) throw last; // offline → nicht weiter probieren
+    }
+    throw last || new Error('Kein Modell verfügbar.');
+  }
+
+  async function diagnose() {
+    const log = [];
+    const s = await settings();
+    if (!s.key) return { ok: false, log: ['Kein Schlüssel gespeichert.'] };
+    try {
+      const models = orderModels(await listModels(s.key));
+      log.push(`Schlüssel gültig. Modelle: ${models.slice(0, 6).join(', ') || 'keine'}`);
+      await saveSettings({ ...s, models, modelsAt: Date.now() });
+    } catch (e) { log.push('Modellliste: ' + (e.raw || e.message)); return { ok: false, log, error: e.message }; }
+    try {
+      const t = await generate({ contents: [{ role: 'user', parts: [{ text: 'Antworte nur mit: OK' }] }] }, log);
+      return { ok: true, log, model: (await settings()).model, reply: t.trim() };
+    } catch (e) { return { ok: false, log, error: e.message }; }
+  }
+
+  function parseJson(raw) {
+    try { return JSON.parse(raw); } catch (e) {}
+    const m = raw.match(/\{[\s\S]*\}/); // falls das Modell Text drumherum schreibt
+    if (m) { try { return JSON.parse(m[0]); } catch (e) {} }
+    return null;
   }
 
   // Strukturierte Antwort: Text + Einträge für Essen und Sport
@@ -64,7 +130,7 @@ const Coach = (() => {
         items: { type: 'OBJECT', properties: {
           name: { type: 'STRING' }, grams: { type: 'NUMBER', description: 'geschätzte Menge in Gramm' },
           kcal: { type: 'NUMBER' }, protein: { type: 'NUMBER' }, carbs: { type: 'NUMBER' }, fat: { type: 'NUMBER' },
-          meal: { type: 'STRING', enum: ['breakfast', 'lunch', 'dinner', 'snack'] },
+          meal: { type: 'STRING', description: 'breakfast, lunch, dinner oder snack' },
         }, required: ['name', 'grams', 'kcal', 'protein', 'carbs', 'fat', 'meal'] },
       },
       activities: {
@@ -92,6 +158,8 @@ EINTRAGEN:
 
 AKTUELLE DATEN (${ctx.dateLabel}):
 ${ctx.summary}
+
+Antworte IMMER als JSON-Objekt mit den Feldern reply (Text), foods (Liste) und activities (Liste).
 
 Nutze diese Daten für persönliche Tipps. Erfinde keine Daten, die hier nicht stehen. Die Kalorienziele werden einmal pro Woche automatisch über den Gewichtstrend angepasst; du änderst sie nicht selbst.`;
   }
@@ -140,8 +208,8 @@ Nutze diese Daten für persönliche Tipps. Erfinde keine Daten, die hier nicht s
       contents,
       generationConfig: { responseMimeType: 'application/json', responseSchema: SCHEMA, temperature: 0.6 },
     });
-    let out;
-    try { out = JSON.parse(raw); } catch (e) { out = { reply: raw, foods: [], activities: [] }; }
+    const out = parseJson(raw) || { reply: raw, foods: [], activities: [] };
+    out.foods = Array.isArray(out.foods) ? out.foods : []; out.activities = Array.isArray(out.activities) ? out.activities : [];
     return out;
   }
 
@@ -155,5 +223,5 @@ Nutze diese Daten für persönliche Tipps. Erfinde keine Daten, die hier nicht s
     } catch (e) { return null; }
   }
 
-  return { settings, saveSettings, test, ask, explainAdjust };
+  return { settings, saveSettings, connect, diagnose, generate, parseJson, ask, explainAdjust };
 })();

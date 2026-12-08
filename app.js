@@ -372,16 +372,25 @@ async function renderCoach(v) {
   $('#chatForm').onsubmit = e => { e.preventDefault(); send(inp.value.trim()); };
   inp.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !('ontouchstart' in window)) { e.preventDefault(); send(inp.value.trim()); } };
   v.querySelectorAll('#chips .chip').forEach(c => c.onclick = () => send(c.textContent));
+  v.querySelectorAll('.diag').forEach(c => c.onclick = runDiagnose);
 }
 function msgHtml(m) {
   const logs = (m.logged || []).map(l => `<div class="logged">✓ ${esc(l)}</div>`).join('');
-  return `<div class="msg ${m.role === 'user' ? 'me' : 'bot'}">${md(m.text)}${logs}</div>`;
+  const diag = m.error ? `<button class="chip diag">Verbindung prüfen</button>` : '';
+  return `<div class="msg ${m.role === 'user' ? 'me' : 'bot'}">${md(m.text)}${logs}${diag}</div>`;
 }
 async function saveKey(key) {
   if (!key) return toast('Bitte Schlüssel einfügen');
   toast('Prüfe Schlüssel …');
-  try { await Coach.test(key); const s = await Coach.settings(); await Coach.saveSettings({ ...s, key }); toast('Coach verbunden'); render(); }
-  catch (e) { toast(e.message); }
+  try { await Coach.connect(key); toast('Coach verbunden'); render(); }
+  catch (e) { openModal('Verbindung fehlgeschlagen', `<p>${esc(e.message)}</p>${e.raw ? `<p class="muted small">Details: ${esc(e.raw)}</p>` : ''}`); }
+}
+async function runDiagnose() {
+  openModal('Verbindung prüfen', '<p class="muted">Teste den KI-Zugang …</p>');
+  const r = await Coach.diagnose();
+  $('#modalBody').innerHTML = `<p>${r.ok ? `✓ Alles in Ordnung. Der Coach nutzt <b>${esc(r.model)}</b>.` : `✕ ${esc(r.error || 'Fehler')}`}</p>
+    <details><summary class="muted small">Technische Details</summary><pre class="log">${esc(r.log.join('\n'))}</pre></details>
+    ${r.ok ? '' : '<p class="muted small">Tipp: Erstelle auf aistudio.google.com/apikey einen neuen Schlüssel und speichere ihn im Profil neu.</p>'}`;
 }
 let sending = false;
 async function send(text) {
@@ -409,7 +418,7 @@ async function send(text) {
     }
     await DB.put('chat', { role: 'bot', text: out.reply || 'Erledigt.', logged, at: Date.now() });
   } catch (e) {
-    await DB.put('chat', { role: 'bot', text: '⚠️ ' + e.message, at: Date.now() });
+    await DB.put('chat', { role: 'bot', text: '⚠️ ' + e.message, error: true, at: Date.now() });
   }
   sending = false;
   if (state.tab === 'coach') render();
@@ -610,6 +619,7 @@ async function renderProfile(v) {
       <p class="muted small" id="keyState">…</p>
       <label>KI-Schlüssel (Google AI Studio)<input id="pKey" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza…"></label>
       <button id="pKeySave" class="secondary full">Schlüssel speichern</button>
+      <button id="pDiag" class="secondary full">Verbindung prüfen</button>
       ${p.kcalAdjust ? `<p class="muted small">Bisherige Anpassungen durch den Wochen-Check: ${p.kcalAdjust > 0 ? '+' : ''}${p.kcalAdjust} kcal. <a href="#" id="resetAdj">Zurücksetzen</a></p>` : ''}
     </section>
     <section class="card"><h3>Backup</h3>
@@ -639,6 +649,7 @@ async function renderProfile(v) {
     const cs = await Coach.settings();
     $('#keyState').textContent = cs.key ? `Verbunden (Schlüssel endet auf …${cs.key.slice(-4)}).` : 'Noch nicht verbunden.';
     $('#pKeySave').onclick = () => saveKey($('#pKey').value.trim());
+    $('#pDiag').onclick = runDiagnose;
   }
   if ($('#resetAdj')) $('#resetAdj').onclick = async e => { e.preventDefault(); state.profile.kcalAdjust = 0; await DB.put('kv', state.profile, 'profile'); render(); };
   if ($('#imp')) $('#imp').onchange = e => importData(e.target.files[0]);
