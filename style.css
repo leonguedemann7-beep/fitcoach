@@ -216,3 +216,4 @@ details summary { cursor: pointer; margin-top: 8px; }
 .chatcam { width: 44px; height: 44px; flex: 0 0 44px; align-self: flex-end; background: var(--card2); border-radius: 50%; }
 .add.copy { color: var(--muted); }
 .meal .row2 { margin-top: 0; }
+#help { margin: 0 0 12px; }

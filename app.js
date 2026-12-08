@@ -627,8 +627,15 @@ function weekKey(dateStr) {
   return `KW ${wk} / ${d.getFullYear()}`;
 }
 
+async function loadImage(file) {
+  try { return await createImageBitmap(file); } catch (e) {
+    const url = URL.createObjectURL(file);
+    try { return await new Promise((ok, fail) => { const i = new Image(); i.onload = () => ok(i); i.onerror = fail; i.src = url; }); }
+    finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
+  }
+}
 async function compress(file, max = 1200) {
-  const img = await createImageBitmap(file);
+  const img = await loadImage(file);
   const s = Math.min(1, max / Math.max(img.width, img.height));
   const c = document.createElement('canvas');
   c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
@@ -727,6 +734,7 @@ async function renderProfile(v) {
       <button id="pDiag" class="secondary full">Verbindung prüfen</button>
       ${p.kcalAdjust ? `<p class="muted small">Bisherige Anpassungen durch den Wochen-Check: ${p.kcalAdjust > 0 ? '+' : ''}${p.kcalAdjust} kcal. <a href="#" id="resetAdj">Zurücksetzen</a></p>` : ''}
     </section>
+    <button id="help" class="secondary full">So funktioniert die App</button>
     <section class="card"><h3>Backup</h3>
       <p class="muted small">Deine Daten liegen nur auf diesem Handy. Mach ab und zu ein Backup (z. B. in iCloud Drive speichern), damit bei Handyverlust nichts weg ist.</p>
       <button id="exp" class="secondary full">Backup exportieren</button>
@@ -750,6 +758,7 @@ async function renderProfile(v) {
     render();
   };
   if ($('#exp')) $('#exp').onclick = exportData;
+  if ($('#help')) $('#help').onclick = showHelp;
   if ($('#pKeySave')) {
     const cs = await Coach.settings();
     $('#keyState').textContent = cs.key ? `Verbunden (Schlüssel endet auf …${cs.key.slice(-4)}).` : 'Noch nicht verbunden.';
@@ -795,6 +804,19 @@ async function importData(file) {
   } catch (e) { toast('Datei ist kein gültiges FitCoach-Backup'); }
 }
 function confirmInline() { return window.confirm('Alle aktuellen Daten auf diesem Handy werden durch das Backup ersetzt. Fortfahren?'); }
+
+// ---------- Fehler abfangen ----------
+window.addEventListener('error', e => { console.error(e.error || e.message); toast('Etwas ist schiefgelaufen. Lade die App neu, falls etwas hängt.'); });
+window.addEventListener('unhandledrejection', e => { console.error(e.reason); toast(e.reason?.name === 'QuotaExceededError' ? 'Speicher voll: lösch ein paar Fotos oder mach ein Backup.' : 'Etwas ist schiefgelaufen.'); });
+
+function showHelp() {
+  openModal('So funktioniert FitCoach', `
+    <h3>Essen</h3><p class="muted small">Auf „+ Hinzufügen“ tippen: suchen, Barcode scannen (▥), fotografieren (Kamera) oder selbst eingeben. Einträge antippen zum Ändern oder Löschen. „Wie gestern“ übernimmt eine Mahlzeit vom Vortag.</p>
+    <h3>Coach</h3><p class="muted small">Schreib einfach normal: „2 Brötchen mit Käse“, „1,5 Stunden Hockey“, „Was kann ich heute noch essen?“. Er trägt Essen und Sport selbst ein. Sport zählt zu 50 % ins Budget.</p>
+    <h3>Training</h3><p class="muted small">Plan erstellen, „Training starten“, pro Satz Gewicht und Wiederholungen eintragen und ✓ tippen. Dann läuft der Pausentimer. Übungsnamen antippen, um sie zu tauschen.</p>
+    <h3>Fortschritt</h3><p class="muted small">Jeden Morgen wiegen. Einmal pro Woche Fotos (vorne, Seite, hinten). Alle 7 Tage passt die App dein Kalorienziel an den Gewichtstrend an.</p>
+    <h3>Deine Daten</h3><p class="muted small">Alles liegt nur auf diesem Handy. Mach ab und zu ein Backup im Profil. Was du dem Coach schreibst und Essensfotos gehen zur Auswertung an Google, Körperfotos nie.</p>`);
+}
 
 // ---------- Start ----------
 (async () => {
