@@ -37,9 +37,10 @@ async function render() {
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === state.tab));
   const dayNav = state.tab === 'today';
   $('#prevDay').style.visibility = $('#nextDay').style.visibility = dayNav ? 'visible' : 'hidden';
-  const titles = { weight: 'Gewicht', photos: 'Fortschrittsfotos', profile: 'Profil' };
+  const titles = { weight: 'Gewicht', photos: 'Fortschrittsfotos', profile: 'Profil', coach: 'Coach' };
   $('#title').textContent = dayNav ? (state.date === todayIso() ? 'Heute' : fmtDate(state.date)) : titles[state.tab];
-  const fn = { today: renderToday, weight: renderWeight, photos: renderPhotos, profile: renderProfile }[state.tab];
+  document.body.classList.toggle('chat-mode', state.tab === 'coach');
+  const fn = { today: renderToday, weight: renderWeight, photos: renderPhotos, profile: renderProfile, coach: renderCoach }[state.tab];
   await fn($('#view'));
 }
 
@@ -54,20 +55,28 @@ async function renderToday(v) {
   const p = state.profile;
   const t = Calc.targets(p, await currentWeight());
   const entries = await DB.byDate('food', state.date);
+  const acts = await DB.byDate('activity', state.date);
+  const actKcal = acts.reduce((s, a) => s + a.kcal, 0);
+  const bonus = Math.round(actKcal * Calc.ACTIVITY_SHARE);
+  const goal = t.kcal + bonus;
   const sum = Calc.sumDay(entries);
-  const left = t.kcal - sum.kcal;
-  const pct = Math.min(100, (sum.kcal / t.kcal) * 100);
+  const left = goal - sum.kcal;
+  const pct = Math.min(100, (sum.kcal / goal) * 100);
+  const adjLog = (await DB.get('kv', 'adjustLog')) || [];
+  const lastAdj = adjLog[adjLog.length - 1];
+  const showAdj = lastAdj && !lastAdj.seen;
   const bar = (label, val, goal, cls) => `
     <div class="macro"><div class="macro-top"><span>${label}</span><span>${Math.round(val)} / ${goal} g</span></div>
     <div class="bar"><div class="fill ${cls}" style="width:${Math.min(100, val / goal * 100)}%"></div></div></div>`;
 
   v.innerHTML = `
+    ${showAdj ? `<section class="card banner"><h3>Wochen-Check vom Coach</h3><p>${esc(lastAdj.coachText || lastAdj.text)}</p><button id="adjOk" class="secondary full">Verstanden</button></section>` : ''}
     <section class="card summary">
       <div class="ring" style="--p:${pct}">
         <div><strong class="${left < 0 ? 'over' : ''}">${Math.abs(Math.round(left))}</strong><small>${left < 0 ? 'kcal drüber' : 'kcal übrig'}</small></div>
       </div>
       <div class="sum-side">
-        <div><small>Ziel</small><b>${t.kcal}</b></div>
+        <div><small>Ziel</small><b>${goal}</b>${bonus ? `<small class="bonus">inkl. +${bonus} Sport</small>` : ''}</div>
         <div><small>Gegessen</small><b>${Math.round(sum.kcal)}</b></div>
       </div>
     </section>
@@ -82,10 +91,18 @@ async function renderToday(v) {
           <span>${Math.round(e.kcal)}</span></div>`).join('')}
         <button class="add" data-meal="${k}">+ Hinzufügen</button>
       </section>`;
-    }).join('')}`;
+    }).join('')}
+    <section class="card meal">
+      <div class="meal-head"><h3>Sport</h3><span>${Math.round(actKcal)} kcal</span></div>
+      ${acts.map(a => `<div class="entry act" data-id="${a.id}"><div><div class="name">${esc(a.name)}</div><small>${a.minutes} min · ${Math.round(a.kcal * Calc.ACTIVITY_SHARE)} kcal aufs Budget</small></div><span>${Math.round(a.kcal)}</span></div>`).join('')}
+      <button class="add" id="addAct">+ Sport eintragen</button>
+    </section>`;
 
-  v.querySelectorAll('.add').forEach(b => b.onclick = () => openAddFood(b.dataset.meal));
-  v.querySelectorAll('.entry').forEach(el => el.onclick = () => openEditEntry(Number(el.dataset.id)));
+  if ($('#adjOk')) $('#adjOk').onclick = async () => { lastAdj.seen = true; await DB.put('kv', adjLog, 'adjustLog'); render(); };
+  $('#addAct').onclick = () => openActivity();
+  v.querySelectorAll('.entry.act').forEach(el => el.onclick = () => openEditActivity(Number(el.dataset.id)));
+  v.querySelectorAll('.add[data-meal]').forEach(b => b.onclick = () => openAddFood(b.dataset.meal));
+  v.querySelectorAll('.entry:not(.act)').forEach(el => el.onclick = () => openEditEntry(Number(el.dataset.id)));
 }
 
 function openAddFood(meal) {
@@ -299,6 +316,139 @@ async function openEditEntry(id) {
   $('#eDel').onclick = async () => { await DB.del('food', id); closeModal(); toast('Gelöscht'); render(); };
 }
 
+// ---------- Sport ----------
+const SPORTS = { 'Hockey': 8, 'Krafttraining': 5, 'Joggen': 9.8, 'Radfahren': 7, 'Fußball': 7, 'Schwimmen': 6, 'Spazieren': 3.5, 'Wandern': 6 };
+async function openActivity() {
+  const w = await currentWeight();
+  openModal('Sport eintragen', `
+    <p class="muted small">Schneller geht's im Coach: einfach „2 Stunden Hockey gespielt“ schreiben.</p>
+    <label>Sportart<select id="aS">${Object.keys(SPORTS).map(k => `<option>${k}</option>`).join('')}<option value="">Andere …</option></select></label>
+    <label id="aOW" style="display:none">Name<input id="aO" placeholder="z. B. Tennis"></label>
+    <label>Dauer (Minuten)<input id="aM" type="number" inputmode="numeric" value="60"></label>
+    <label>Verbrauch (kcal), geschätzt oder von der Uhr<input id="aK" type="number" inputmode="numeric"></label>
+    <p class="muted small">${Math.round(Calc.ACTIVITY_SHARE * 100)} % davon kommen auf dein Tagesbudget.</p>
+    <button id="aSave" class="primary full">Eintragen</button>`);
+  const est = () => { const met = SPORTS[$('#aS').value] || 6; $('#aK').value = Math.round(met * w * (Number($('#aM').value) || 0) / 60); };
+  $('#aS').onchange = () => { $('#aOW').style.display = $('#aS').value ? 'none' : ''; est(); };
+  $('#aM').oninput = est; est();
+  $('#aSave').onclick = async () => {
+    const name = $('#aS').value || $('#aO').value.trim() || 'Sport';
+    await DB.put('activity', { date: state.date, name, minutes: Number($('#aM').value) || 0, kcal: Number($('#aK').value) || 0, createdAt: Date.now() });
+    closeModal(); toast('Sport eingetragen'); render();
+  };
+}
+async function openEditActivity(id) {
+  const a = (await DB.byDate('activity', state.date)).find(x => x.id === id); if (!a) return;
+  openModal(a.name, `<label>Dauer (Minuten)<input id="eaM" type="number" value="${a.minutes}"></label>
+    <label>Verbrauch (kcal)<input id="eaK" type="number" value="${Math.round(a.kcal)}"></label>
+    <button id="eaS" class="primary full">Speichern</button><button id="eaD" class="danger full">Löschen</button>`);
+  $('#eaS').onclick = async () => { a.minutes = Number($('#eaM').value) || 0; a.kcal = Number($('#eaK').value) || 0; await DB.put('activity', a); closeModal(); render(); };
+  $('#eaD').onclick = async () => { await DB.del('activity', id); closeModal(); render(); };
+}
+
+// ---------- Coach ----------
+const md = t => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\n/g, '<br>');
+async function renderCoach(v) {
+  const s = await Coach.settings();
+  if (!s.key) {
+    v.innerHTML = `<section class="card intro"><h2>Dein Coach wartet</h2>
+      <p>Damit der Coach antworten kann, brauchst du einen kostenlosen KI-Schlüssel von Google. Das dauert zwei Minuten:</p>
+      <ol class="steps"><li>Öffne <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> und melde dich mit einem Google-Konto an.</li>
+      <li>Tippe auf „API-Schlüssel erstellen“ und kopiere ihn.</li><li>Füge ihn hier ein.</li></ol>
+      <label>KI-Schlüssel<input id="kIn" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza…"></label>
+      <button id="kSave" class="primary full">Verbinden</button>
+      <p class="muted small">🔒 Der Schlüssel bleibt nur auf diesem Handy. Was du dem Coach schreibst, und deine Tageswerte gehen zur Beantwortung an Google. Fotos gehen nie raus.</p></section>`;
+    $('#kSave').onclick = () => saveKey($('#kIn').value.trim());
+    return;
+  }
+  const msgs = await DB.all('chat');
+  v.innerHTML = `<div id="chat">${msgs.length ? '' : `<div class="msg bot">Hi ${esc(state.profile.name || '')}! Ich bin dein Coach. Sag mir einfach, was du gegessen oder trainiert hast, z. B. „2 Brötchen mit Käse zum Frühstück“ oder „2 Stunden Hockey gespielt“. Oder frag mich, was du heute noch essen kannst.</div>`}
+    ${msgs.map(msgHtml).join('')}</div>
+    <div id="chips">${['Was kann ich heute noch essen?', 'Wie läuft meine Woche?', 'Eiweißreicher Snack?'].map(c => `<button class="chip">${c}</button>`).join('')}</div>
+    <form id="chatForm"><textarea id="chatIn" rows="1" placeholder="Schreib deinem Coach …"></textarea><button class="primary send" aria-label="Senden">↑</button></form>`;
+  const box = $('#chat'); box.scrollTop = box.scrollHeight; window.scrollTo(0, document.body.scrollHeight);
+  const inp = $('#chatIn');
+  inp.oninput = () => { inp.style.height = 'auto'; inp.style.height = Math.min(120, inp.scrollHeight) + 'px'; };
+  $('#chatForm').onsubmit = e => { e.preventDefault(); send(inp.value.trim()); };
+  inp.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !('ontouchstart' in window)) { e.preventDefault(); send(inp.value.trim()); } };
+  v.querySelectorAll('#chips .chip').forEach(c => c.onclick = () => send(c.textContent));
+}
+function msgHtml(m) {
+  const logs = (m.logged || []).map(l => `<div class="logged">✓ ${esc(l)}</div>`).join('');
+  return `<div class="msg ${m.role === 'user' ? 'me' : 'bot'}">${md(m.text)}${logs}</div>`;
+}
+async function saveKey(key) {
+  if (!key) return toast('Bitte Schlüssel einfügen');
+  toast('Prüfe Schlüssel …');
+  try { await Coach.test(key); const s = await Coach.settings(); await Coach.saveSettings({ ...s, key }); toast('Coach verbunden'); render(); }
+  catch (e) { toast(e.message); }
+}
+let sending = false;
+async function send(text) {
+  if (!text || sending) return;
+  sending = true;
+  const box = $('#chat');
+  await DB.put('chat', { role: 'user', text, at: Date.now() });
+  box.insertAdjacentHTML('beforeend', msgHtml({ role: 'user', text }) + '<div class="msg bot typing"><span></span><span></span><span></span></div>');
+  $('#chatIn').value = ''; $('#chatIn').style.height = 'auto';
+  box.scrollTop = box.scrollHeight; window.scrollTo(0, document.body.scrollHeight);
+  try {
+    const out = await Coach.ask(text);
+    const logged = [];
+    const today = todayIso();
+    for (const f of out.foods || []) {
+      const g = Number(f.grams) || 0;
+      const per100 = g > 0 ? { kcal: f.kcal / g * 100, protein: f.protein / g * 100, carbs: f.carbs / g * 100, fat: f.fat / g * 100 } : null;
+      await DB.put('food', { date: today, meal: MEALS[f.meal] ? f.meal : 'snack', name: f.name, grams: g || null, kcal: +f.kcal || 0, protein: +f.protein || 0,
+        carbs: +f.carbs || 0, fat: +f.fat || 0, per100, source: 'coach', createdAt: Date.now() });
+      logged.push(`${f.name} · ${Math.round(f.kcal)} kcal → ${MEALS[f.meal] || 'Snacks'}`);
+    }
+    for (const a of out.activities || []) {
+      await DB.put('activity', { date: today, name: a.name, minutes: Math.round(+a.minutes || 0), kcal: Math.round(+a.kcal || 0), source: 'coach', createdAt: Date.now() });
+      logged.push(`${a.name} · ${Math.round(a.minutes)} min · ${Math.round(a.kcal)} kcal (+${Math.round(a.kcal * Calc.ACTIVITY_SHARE)} aufs Budget)`);
+    }
+    await DB.put('chat', { role: 'bot', text: out.reply || 'Erledigt.', logged, at: Date.now() });
+  } catch (e) {
+    await DB.put('chat', { role: 'bot', text: '⚠️ ' + e.message, at: Date.now() });
+  }
+  sending = false;
+  if (state.tab === 'coach') render();
+}
+
+// Wöchentlicher Check: läuft beim Öffnen, höchstens alle 7 Tage
+async function weeklyCheck() {
+  const p = state.profile; if (!p) return;
+  const today = todayIso();
+  if (p.lastAdjust) {
+    const days = (new Date(today) - new Date(p.lastAdjust)) / 864e5;
+    if (days < 7) return;
+  } else if (!p.createdAt) { p.createdAt = today; await DB.put('kv', p, 'profile'); return; }
+  else if ((new Date(today) - new Date(p.createdAt)) / 864e5 < 14) return;
+  const ws = await DB.all('weight');
+  let logged = 0;
+  for (let i = 1; i <= 7; i++) { const d = new Date(); d.setDate(d.getDate() - i); if ((await DB.byDate('food', iso(d))).length) logged++; }
+  const r = Calc.weeklyAdjust(p, ws, logged, today);
+  let text;
+  if (r.skip) text = `Diese Woche keine Anpassung: ${r.skip}`;
+  else {
+    const dir = r.actual < 0 ? 'abgenommen' : 'zugenommen';
+    const de = n => r1(n).toLocaleString('de-DE');
+    const base = `Dein 7-Tage-Schnitt ist von ${de(r.before)} auf ${de(r.now)} kg gegangen (${de(Math.abs(r.actual))} kg ${dir}, Ziel: ${r.expected > 0 ? '+' : ''}${de(r.expected)} kg/Woche).`;
+    if (r.change) { p.kcalAdjust = (Number(p.kcalAdjust) || 0) + r.change; text = `${base} Dein Tagesziel ändert sich um ${r.change > 0 ? '+' : ''}${r.change} kcal.`; }
+    else text = `${base} Das passt, dein Ziel bleibt gleich.`;
+  }
+  p.lastAdjust = today;
+  await DB.put('kv', p, 'profile'); state.profile = p;
+  const log = (await DB.get('kv', 'adjustLog')) || [];
+  const entry = { date: today, text, change: r.change || 0 };
+  log.push(entry); await DB.put('kv', log, 'adjustLog');
+  if (!r.skip && (await Coach.settings()).key) {
+    entry.coachText = await Coach.explainAdjust(text);
+    if (entry.coachText) entry.coachText += `\n\n(${text})`;
+    await DB.put('kv', log, 'adjustLog');
+  }
+}
+
 // ---------- Gewicht ----------
 async function renderWeight(v) {
   const ws = (await DB.all('weight')).sort((a, b) => a.date.localeCompare(b.date));
@@ -456,6 +606,12 @@ async function renderProfile(v) {
     ${t ? `<section class="card"><h3>Dein Tagesbedarf</h3>
       <div class="stats"><div><small>Verbrauch</small><b>${t.tdee} kcal</b></div><div><small>Ziel</small><b>${t.kcal} kcal</b></div></div>
       <p class="muted small">Eiweiß ${t.protein} g · Kohlenhydrate ${t.carbs} g · Fett ${t.fat} g. Berechnet mit deinem 7-Tage-Gewichtsschnitt. Ab Schritt 2 passt der Coach das wöchentlich an.</p></section>
+    <section class="card"><h3>Coach</h3>
+      <p class="muted small" id="keyState">…</p>
+      <label>KI-Schlüssel (Google AI Studio)<input id="pKey" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza…"></label>
+      <button id="pKeySave" class="secondary full">Schlüssel speichern</button>
+      ${p.kcalAdjust ? `<p class="muted small">Bisherige Anpassungen durch den Wochen-Check: ${p.kcalAdjust > 0 ? '+' : ''}${p.kcalAdjust} kcal. <a href="#" id="resetAdj">Zurücksetzen</a></p>` : ''}
+    </section>
     <section class="card"><h3>Backup</h3>
       <p class="muted small">Deine Daten liegen nur auf diesem Handy. Mach ab und zu ein Backup (z. B. in iCloud Drive speichern), damit bei Handyverlust nichts weg ist.</p>
       <button id="exp" class="secondary full">Backup exportieren</button>
@@ -470,6 +626,7 @@ async function renderProfile(v) {
       activity: Number($('#pAct').value), goal: $('#pGoal').value };
     if (!np.birth || !(np.height > 100) || !(np.weight > 25)) return toast('Bitte Geburtsdatum, Größe und Gewicht ausfüllen');
     const first = !state.profile;
+    if (first) np.createdAt = todayIso();
     await DB.put('kv', np, 'profile');
     if (!(await DB.get('weight', todayIso()))) await DB.put('weight', { date: todayIso(), kg: np.weight });
     state.profile = np;
@@ -478,6 +635,12 @@ async function renderProfile(v) {
     render();
   };
   if ($('#exp')) $('#exp').onclick = exportData;
+  if ($('#pKeySave')) {
+    const cs = await Coach.settings();
+    $('#keyState').textContent = cs.key ? `Verbunden (Schlüssel endet auf …${cs.key.slice(-4)}).` : 'Noch nicht verbunden.';
+    $('#pKeySave').onclick = () => saveKey($('#pKey').value.trim());
+  }
+  if ($('#resetAdj')) $('#resetAdj').onclick = async e => { e.preventDefault(); state.profile.kcalAdjust = 0; await DB.put('kv', state.profile, 'profile'); render(); };
   if ($('#imp')) $('#imp').onchange = e => importData(e.target.files[0]);
 }
 
@@ -486,7 +649,8 @@ async function exportData() {
   toast('Backup wird erstellt …');
   const photos = await Promise.all((await DB.all('photos')).map(async p => ({ ...p, blob: await b64(p.blob) })));
   const data = { app: 'fitcoach', version: 1, exportedAt: new Date().toISOString(),
-    profile: await DB.get('kv', 'profile'), food: await DB.all('food'), weight: await DB.all('weight'), recent: await DB.all('recent'), photos };
+    profile: await DB.get('kv', 'profile'), food: await DB.all('food'), weight: await DB.all('weight'), recent: await DB.all('recent'), activity: await DB.all('activity'),
+    chat: await DB.all('chat'), adjustLog: await DB.get('kv', 'adjustLog'), photos }; // KI-Schlüssel bewusst NICHT im Backup
   const file = new File([JSON.stringify(data)], `fitcoach-backup-${todayIso()}.json`, { type: 'application/json' });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     try { await navigator.share({ files: [file], title: 'FitCoach Backup' }); return; } catch (e) { if (e.name === 'AbortError') return; }
@@ -499,11 +663,14 @@ async function importData(file) {
     const data = JSON.parse(await file.text());
     if (data.app !== 'fitcoach') throw new Error('kein Backup');
     if (!confirmInline()) return;
-    for (const s of ['food', 'weight', 'recent', 'photos']) await DB.clear(s);
+    for (const s of ['food', 'weight', 'recent', 'photos', 'activity', 'chat']) await DB.clear(s);
     if (data.profile) await DB.put('kv', data.profile, 'profile');
     for (const f of data.food || []) await DB.put('food', f);
     for (const w of data.weight || []) await DB.put('weight', w);
     for (const r of data.recent || []) await DB.put('recent', r);
+    for (const a of data.activity || []) await DB.put('activity', a);
+    for (const c of data.chat || []) await DB.put('chat', c);
+    if (data.adjustLog) await DB.put('kv', data.adjustLog, 'adjustLog');
     for (const p of data.photos || []) await DB.put('photos', { ...p, blob: await (await fetch(p.blob)).blob() });
     state.profile = await DB.get('kv', 'profile');
     toast('Backup wiederhergestellt'); render();
@@ -515,6 +682,7 @@ function confirmInline() { return window.confirm('Alle aktuellen Daten auf diese
 (async () => {
   state.profile = await DB.get('kv', 'profile');
   if (!state.profile) state.tab = 'profile';
+  else await weeklyCheck().catch(() => {});
   render();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
