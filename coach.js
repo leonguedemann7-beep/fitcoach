@@ -181,6 +181,8 @@ Nutze diese Daten für persönliche Tipps. Erfinde keine Daten, die hier nicht s
       if (s.kcal) last7.push(`${k}: ${Math.round(s.kcal)} kcal, ${Math.round(s.protein)} g Eiweiß`);
     }
     const adj = await DB.get('kv', 'adjustLog') || [];
+    const plan = await DB.get('kv', 'plan');
+    const wos = (await DB.all('workouts')).filter(x => x.finishedAt).sort((a, b) => b.finishedAt - a.finishedAt).slice(0, 4);
     const lines = [
       `Profil: ${p.sex === 'f' ? 'weiblich' : 'männlich'}, ${Calc.age(p.birth)} Jahre, ${p.height} cm, Ziel: ${Calc.GOALS[p.goal]?.label}${p.targetWeight ? `, Zielgewicht ${p.targetWeight} kg` : ''}.`,
       `Gewicht: 7-Tage-Schnitt ${r1(w)} kg. Letzte Wiegungen: ${ws.slice(-10).map(x => `${x.date.slice(5)} ${x.kg}`).join(', ') || 'keine'}.`,
@@ -190,6 +192,8 @@ Nutze diese Daten für persönliche Tipps. Erfinde keine Daten, die hier nicht s
       `Sport heute: ${act.map(a => `${a.name} ${a.minutes} min (${Math.round(a.kcal)} kcal)`).join(', ') || 'keiner'}.`,
       `Letzte 7 Tage: ${last7.join(' | ') || 'keine Einträge'}.`,
       adj.length ? `Letzte Zielanpassung: ${adj[adj.length - 1].text}` : '',
+      plan ? `Trainingsplan "${plan.name}": ${plan.days.map(d => `${d.name} (${d.exercises.map(e => e.name).join(', ')})`).join(' | ')}` : 'Noch kein Trainingsplan (im Tab Training erstellbar).',
+      wos.length ? `Letzte Trainings: ${wos.map(w => `${w.date} ${w.dayName}: ${w.exercises.map(e => `${e.name} ${e.sets.map(s => (s.kg ? s.kg + 'x' : '') + s.reps).join('/')}`).join('; ')}`).join(' || ')}` : '',
     ].filter(Boolean);
     return {
       name: p.name, weight: r1(w), time: new Date().toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }),

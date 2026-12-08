@@ -1,7 +1,7 @@
 // Lokale Datenbank (IndexedDB). Alle Daten bleiben auf dem Gerät.
 const DB = (() => {
   const NAME = 'fitcoach';
-  const VERSION = 2;
+  const VERSION = 3;
   let dbp = null;
 
   function open() {
@@ -22,6 +22,10 @@ const DB = (() => {
         }
         if (!db.objectStoreNames.contains('activity')) {
           const s = db.createObjectStore('activity', { keyPath: 'id', autoIncrement: true });
+          s.createIndex('date', 'date');
+        }
+        if (!db.objectStoreNames.contains('workouts')) {
+          const s = db.createObjectStore('workouts', { keyPath: 'id', autoIncrement: true });
           s.createIndex('date', 'date');
         }
         if (!db.objectStoreNames.contains('chat')) db.createObjectStore('chat', { keyPath: 'id', autoIncrement: true });

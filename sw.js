@@ -1,6 +1,6 @@
 // Offline-Cache für die App-Dateien. Daten selbst liegen in IndexedDB.
-const CACHE = 'fitcoach-v4';
-const FILES = ['./', 'index.html', 'style.css', 'db.js', 'calc.js', 'coach.js', 'app.js', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png', 'vendor/zxing-browser.min.js'];
+const CACHE = 'fitcoach-v6';
+const FILES = ['./', 'index.html', 'style.css', 'db.js', 'calc.js', 'coach.js', 'training.js', 'training-ui.js', 'app.js', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png', 'vendor/zxing-browser.min.js'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES))); self.skipWaiting(); });
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))));

@@ -10,7 +10,7 @@ const MEALS = { breakfast: 'Frühstück', lunch: 'Mittagessen', dinner: 'Abendes
 const OFF = 'https://world.openfoodfacts.org';
 const OFF_FIELDS = 'code,product_name,product_name_de,brands,nutriments,serving_quantity';
 
-const state = { tab: 'today', date: todayIso(), profile: null };
+const state = { tab: 'today', date: todayIso(), profile: null, progress: 'weight' };
 
 // ---------- Allgemein ----------
 function toast(msg) {
@@ -27,6 +27,7 @@ $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeM
 
 document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => {
   if (!state.profile && b.dataset.tab !== 'profile') return toast('Bitte zuerst dein Profil ausfüllen');
+  if (b.dataset.tab === state.tab) { window.scrollTo({ top: 0, behavior: 'smooth' }); }
   state.tab = b.dataset.tab; render();
 });
 $('#prevDay').onclick = () => shiftDay(-1);
@@ -37,10 +38,11 @@ async function render() {
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === state.tab));
   const dayNav = state.tab === 'today';
   $('#prevDay').style.visibility = $('#nextDay').style.visibility = dayNav ? 'visible' : 'hidden';
-  const titles = { weight: 'Gewicht', photos: 'Fortschrittsfotos', profile: 'Profil', coach: 'Coach' };
+  const titles = { progress: 'Fortschritt', training: 'Training', profile: 'Profil', coach: 'Coach' };
   $('#title').textContent = dayNav ? (state.date === todayIso() ? 'Heute' : fmtDate(state.date)) : titles[state.tab];
   document.body.classList.toggle('chat-mode', state.tab === 'coach');
-  const fn = { today: renderToday, weight: renderWeight, photos: renderPhotos, profile: renderProfile, coach: renderCoach }[state.tab];
+  if (state.tab !== 'training') stopRest();
+  const fn = { today: renderToday, progress: renderProgress, training: renderTraining, profile: renderProfile, coach: renderCoach }[state.tab];
   await fn($('#view'));
 }
 
@@ -458,6 +460,47 @@ async function weeklyCheck() {
   }
 }
 
+// ---------- Fortschritt (Gewicht + Fotos) ----------
+async function renderProgress(v) {
+  v.innerHTML = `<div class="seg top" id="prSeg"><button data-p="weight" class="${state.progress === 'weight' ? 'active' : ''}">Gewicht</button><button data-p="photos" class="${state.progress === 'photos' ? 'active' : ''}">Fotos</button><button data-p="stats" class="${state.progress === 'stats' ? 'active' : ''}">Statistik</button></div><div id="prBody"></div>`;
+  v.querySelectorAll('#prSeg button').forEach(b => b.onclick = () => { state.progress = b.dataset.p; render(); });
+  const body = $('#prBody');
+  if (state.progress === 'photos') return renderPhotos(body);
+  if (state.progress === 'stats') return renderStats(body);
+  return renderWeight(body);
+}
+
+async function renderStats(v) {
+  const p = state.profile;
+  const days = [];
+  for (let i = 0; i < 28; i++) { const d = new Date(); d.setDate(d.getDate() - i); days.push(iso(d)); }
+  const foodAll = await DB.all('food');
+  const byDay = {}; foodAll.forEach(f => { (byDay[f.date] ||= []).push(f); });
+  const logged = days.filter(d => byDay[d]?.length);
+  let streak = 0; for (const d of days) { if (byDay[d]?.length) streak++; else if (d !== todayIso()) break; }
+  const t = Calc.targets(p, await currentWeight());
+  const last7 = days.slice(0, 7).filter(d => byDay[d]?.length && d !== todayIso());
+  const avg = k => last7.length ? last7.reduce((s, d) => s + Calc.sumDay(byDay[d])[k], 0) / last7.length : 0;
+  const ws = (await DB.all('workouts')).filter(w => w.finishedAt);
+  const w28 = ws.filter(w => w.date >= days[27]).length;
+  const bars = days.slice(0, 14).reverse().map(d => { const k = byDay[d] ? Calc.sumDay(byDay[d]).kcal : 0; return { d, k }; });
+  const max = Math.max(t.kcal * 1.3, ...bars.map(b => b.k));
+  v.innerHTML = `
+    <section class="card stats">
+      <div><small>Tage in Folge</small><b>${streak} 🔥</b></div>
+      <div><small>Eingetragen (28 T.)</small><b>${logged.length} Tage</b></div>
+      <div><small>Ø kcal (7 T.)</small><b>${Math.round(avg('kcal')) || '–'}</b></div>
+      <div><small>Ø Eiweiß (7 T.)</small><b>${Math.round(avg('protein')) || '–'} g</b></div>
+      <div><small>Trainings (28 T.)</small><b>${w28}</b></div>
+      <div><small>Rekorde gesamt</small><b>${ws.reduce((n, w) => n + (w.prs || []).length, 0)}</b></div>
+    </section>
+    <section class="card"><h3>Kalorien, letzte 14 Tage</h3>
+      <div class="kbars">${bars.map(b => `<div class="kb"><div class="kbf ${b.k > t.kcal * 1.05 ? 'over' : ''}" style="height:${(b.k / max) * 100}%"></div><small>${new Date(b.d + 'T12:00').getDate()}</small></div>`).join('')}
+      <div class="kline" style="bottom:calc(18px + ${(t.kcal / max).toFixed(3)} * 142px)"></div></div>
+      <p class="legend"><span class="linel"></span>Tagesziel ${t.kcal} kcal</p>
+    </section>`;
+}
+
 // ---------- Gewicht ----------
 async function renderWeight(v) {
   const ws = (await DB.all('weight')).sort((a, b) => a.date.localeCompare(b.date));
@@ -661,7 +704,7 @@ async function exportData() {
   const photos = await Promise.all((await DB.all('photos')).map(async p => ({ ...p, blob: await b64(p.blob) })));
   const data = { app: 'fitcoach', version: 1, exportedAt: new Date().toISOString(),
     profile: await DB.get('kv', 'profile'), food: await DB.all('food'), weight: await DB.all('weight'), recent: await DB.all('recent'), activity: await DB.all('activity'),
-    chat: await DB.all('chat'), adjustLog: await DB.get('kv', 'adjustLog'), photos }; // KI-Schlüssel bewusst NICHT im Backup
+    chat: await DB.all('chat'), adjustLog: await DB.get('kv', 'adjustLog'), workouts: await DB.all('workouts'), plan: await DB.get('kv', 'plan'), photos }; // KI-Schlüssel bewusst NICHT im Backup
   const file = new File([JSON.stringify(data)], `fitcoach-backup-${todayIso()}.json`, { type: 'application/json' });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     try { await navigator.share({ files: [file], title: 'FitCoach Backup' }); return; } catch (e) { if (e.name === 'AbortError') return; }
@@ -674,7 +717,7 @@ async function importData(file) {
     const data = JSON.parse(await file.text());
     if (data.app !== 'fitcoach') throw new Error('kein Backup');
     if (!confirmInline()) return;
-    for (const s of ['food', 'weight', 'recent', 'photos', 'activity', 'chat']) await DB.clear(s);
+    for (const s of ['food', 'weight', 'recent', 'photos', 'activity', 'chat', 'workouts']) await DB.clear(s);
     if (data.profile) await DB.put('kv', data.profile, 'profile');
     for (const f of data.food || []) await DB.put('food', f);
     for (const w of data.weight || []) await DB.put('weight', w);
@@ -682,6 +725,8 @@ async function importData(file) {
     for (const a of data.activity || []) await DB.put('activity', a);
     for (const c of data.chat || []) await DB.put('chat', c);
     if (data.adjustLog) await DB.put('kv', data.adjustLog, 'adjustLog');
+    for (const w of data.workouts || []) await DB.put('workouts', w);
+    if (data.plan) await DB.put('kv', data.plan, 'plan');
     for (const p of data.photos || []) await DB.put('photos', { ...p, blob: await (await fetch(p.blob)).blob() });
     state.profile = await DB.get('kv', 'profile');
     toast('Backup wiederhergestellt'); render();
